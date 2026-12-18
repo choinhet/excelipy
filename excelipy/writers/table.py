@@ -74,9 +74,10 @@ METRICS_FILE = "font_metrics.json.gz"
 # loses nothing, and a carried font measures to the bit as an installed one.
 METRICS_SUBPIXEL = 64
 
-# Excel lays text out on whole pixels, so a line that overruns by less than one
-# is drawn, not wrapped.
-FIT_TOLERANCE_PX = 1.0
+# The widths Windows draws each character at, in whole pixels, by family,
+# weight and em - what Excel lays a cell out on. See
+# tools/generate_gdi_widths.py, which reads them off Windows.
+GDI_WIDTHS_FILE = "gdi_widths.json.gz"
 
 # Characters a line may end on, dash kept on the line it ends
 BREAK_AFTER_CHARS = "-\u2013\u2014"
@@ -372,6 +373,45 @@ def _carried_faces() -> dict[str, Any]:
         return {"measured_at": MEASURE_PX, "subpixel": METRICS_SUBPIXEL, "faces": {}}
 
 
+@lru_cache(maxsize=1)
+def _gdi_faces() -> dict[str, Any]:
+    """The widths Windows draws each carried face at, read from disk once."""
+    try:
+        packed = (files("excelipy.resources") / GDI_WIDTHS_FILE).read_bytes()
+        return json.loads(gzip.decompress(packed))
+    except (OSError, ValueError) as e:
+        log.warning(f"Could not read the carried GDI widths.\nException: {e}")
+        return {"dpi": 96, "chars": "", "faces": {}}
+
+
+@lru_cache
+def _gdi_widths(font_family: str, font_size: int, bold: bool) -> dict[str, int] | None:
+    """
+    The whole-pixel width Excel draws each character of this font at, if
+    carried.
+
+    Excel lays a cell out on the widths Windows draws: whole pixels at a
+    whole-pixel em, set by the font's hinting, with no kerning. Those differ
+    from the font's own widths by a few percent either way, which is a line
+    more or less on text near its column's edge - so where they are carried,
+    every machine measures by them, whatever fonts it has.
+
+    Examples:
+        >>> _gdi_widths("Calibri", 11, False)["0"]
+        7
+        >>> _gdi_widths("Verdana", 11, False) is None
+        True
+    """
+    carried = _gdi_faces()
+    em = math.floor(font_size * carried["dpi"] / 72 + 0.5)
+    weight = "bold" if bold else "regular"
+    faces = carried["faces"]
+    table = faces.get(font_family.lower(), {}).get(weight, {}).get(str(em))
+    if table is None:
+        return None
+    return dict(zip(carried["chars"], table))
+
+
 @lru_cache
 def _carried(font_family: str, bold: bool) -> _Carried | None:
     """
@@ -467,6 +507,8 @@ def clear_font_caches() -> None:
         _resolve_font,
         _fc_match,
         _carried,
+        _gdi_faces,
+        _gdi_widths,
         _load_font,
         get_char_size,
         _kern_px,
@@ -537,6 +579,9 @@ def get_char_size(
     font_family: str,
     bold: bool = False,
 ) -> int | float:
+    drawn = _gdi_widths(font_family, font_size, bold)
+    if drawn is not None:
+        return drawn.get(char, max(drawn.values()))
     carried = _carried(font_family, bold)
     if carried is not None:
         return carried.px(carried.advance(char), font_size)
@@ -556,7 +601,11 @@ def _kern_px(
     A line is exactly its characters' advances plus the kerning between each
     neighbouring pair, so caching the pairs - of which text uses few - measures
     a line exactly without laying one out, which costs several times as much.
+    Windows draws a cell without kerning, so a font Excel's widths are carried
+    for has none.
     """
+    if _gdi_widths(font_family, font_size, bold) is not None:
+        return 0.0
     carried = _carried(font_family, bold)
     if carried is not None:
         return carried.px(carried.kern(pair), font_size)
@@ -643,27 +692,49 @@ def get_text_size(
     return _px_to_excel(get_text_px(text, font_size, font_family, bold))
 
 
-def _excel_to_px(size: float, filtered: bool = False) -> float:
+def _excel_to_px(size: float, filtered: bool = False, padded: bool = True) -> float:
     """
     How many pixels of text a column (or merged span) of ``size`` fits.
 
     A column is a fixed width in pixels - ``size`` digits of the default font,
-    less the padding Excel keeps and the filter button if the cell carries one.
-    A cell in a larger font fits less of it, which is why text is measured in
-    its own font and the column in the default one.
+    less the filter button if the cell carries one. A cell in a larger font
+    fits less of it, which is why text is measured in its own font and the
+    column in the default one.
 
     The pixels come from Excel's own conversion, which works in whole digits.
     Reading a column back through a fractional digit makes it some 6% wider
     than Excel draws it, and text Excel wraps then fits.
+
+    Text measured by the widths Excel draws gets all ``size`` digits, which is
+    how Excel wraps it. Text measured any other way is ``padded``: it gives up
+    the 5 pixels Excel keeps around a cell's text as well, since its widths
+    come out short of what Excel draws as often as not.
 
     Examples:
         >>> _excel_to_px(_px_to_excel(83.0)) >= 83.0
         True
         >>> _excel_to_px(20, filtered=True) < _excel_to_px(20)
         True
+        >>> _excel_to_px(80, padded=False)
+        560.0
     """
-    taken = EXCEL_PADDING_PX + (FILTER_BUTTON_PX if filtered else 0)
+    padding = EXCEL_PADDING_PX if padded else 0
+    taken = padding + (FILTER_BUTTON_PX if filtered else 0)
     return max(_column_px(size) - taken, 0.0)
+
+
+def _text_room(
+    size: float,
+    filtered: bool,
+    font_size: int | None,
+    font_family: str | None,
+    bold: bool,
+) -> float:
+    """The pixels a column of ``size`` gives text in this font to wrap in."""
+    drawn = _gdi_widths(
+        font_family or DEFAULT_FONT_FAMILY, font_size or DEFAULT_FONT_SIZE, bold
+    )
+    return _excel_to_px(size, filtered, padded=drawn is None)
 
 
 def _break_chunks(word: str) -> list[str]:
@@ -711,7 +782,7 @@ def _longest_prefix(
     tail = ""
     for taken, char in enumerate(word):
         used += _append_px(tail, char, font_size, font_family, bold)
-        if taken and used > available_px + FIT_TOLERANCE_PX:
+        if taken and used > available_px:
             return taken
         tail = char
     return max(len(word), 1)
@@ -733,7 +804,7 @@ def _count_paragraph_lines(
             # A word starts after a space; a chunk of one carries straight on
             piece = f" {chunk}" if used and idx == 0 else chunk
             width = _append_px(tail, piece, font_size, font_family, bold)
-            if used + width <= available_px + FIT_TOLERANCE_PX:
+            if used + width <= available_px:
                 used += width
                 tail = piece[-1:] or tail
                 continue
@@ -741,14 +812,14 @@ def _count_paragraph_lines(
                 lines += 1
                 used, tail = 0.0, ""
                 width = _line_px(chunk, font_size, font_family, bold)
-            if width <= available_px + FIT_TOLERANCE_PX:
+            if width <= available_px:
                 used, tail = width, chunk[-1:]
                 continue
             # Wider than a whole line on its own: Excel breaks it mid-chunk
             rest = chunk
             while True:
                 width = _line_px(rest, font_size, font_family, bold)
-                if width <= available_px + FIT_TOLERANCE_PX:
+                if width <= available_px:
                     break
                 rest = rest[
                     _longest_prefix(rest, available_px, font_size, font_family, bold) :
@@ -772,6 +843,9 @@ def count_lines(
     spaces, and a word only breaks mid-word when it is wider than the whole
     line on its own. Each candidate line is measured whole, since a line is
     narrower than its characters measured one by one.
+
+    A line holds what fits ``available_px`` to the pixel: measured by the
+    widths Excel draws, that is exactly where Excel breaks it.
 
     Examples:
         >>> count_lines("a b", 1000)
@@ -797,6 +871,27 @@ def get_row_height(lines: int, font_size: int | None) -> float:
         DEFAULT_ROW_HEIGHT,
         (font_size or DEFAULT_FONT_SIZE) * DEFAULT_LINE_SPACING * lines,
     )
+
+
+def _kept_height(height: float) -> float:
+    """
+    ``height``, moved off the sheet's default height so it is written at all.
+
+    xlsxwriter leaves a row whose height equals the default exactly out of the
+    file, as if it had never been set. Excel then sizes the row itself when the
+    file opens, and on wrapped text that nearly fills its column it adds an
+    empty second line - so a single line of text at its default height is asked
+    for one pixel (0.75pt) taller, which is written.
+
+    Examples:
+        >>> _kept_height(DEFAULT_ROW_HEIGHT)
+        15.75
+        >>> _kept_height(25.2)
+        25.2
+    """
+    if height == DEFAULT_ROW_HEIGHT:
+        return DEFAULT_ROW_HEIGHT + 0.75
+    return height
 
 
 def _maybe_format(text: float | int | str, num_format: str | None) -> str:
@@ -933,12 +1028,18 @@ def _fit_row(
     if "\n" in measure.text or measure.size > available_size:
         lines = count_lines(
             measure.text,
-            _excel_to_px(available_size, filtered),
+            _text_room(
+                available_size,
+                filtered,
+                measure.font_size,
+                measure.font_family,
+                measure.bold,
+            ),
             measure.font_size,
             measure.font_family,
             measure.bold,
         )
-    height = get_row_height(lines, measure.font_size)
+    height = _kept_height(get_row_height(lines, measure.font_size))
     heights = getattr(worksheet, ROW_CACHE_NAME, None)
     if heights is None:
         heights = {}

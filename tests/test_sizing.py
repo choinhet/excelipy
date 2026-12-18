@@ -1,28 +1,35 @@
 import contextlib
 import io
+import json
+import logging
 import math
 import os
 import random
+import re
 import string
+import zipfile
+from pathlib import Path
 
 import pandas as pd
 import pytest
 import xlsxwriter
 
 import excelipy as ep
+import excelipy.writers.table as table
 from excelipy.writers.table import (
     DEFAULT_FONT_SIZE,
     DEFAULT_LINE_SPACING,
-    FIT_TOLERANCE_PX,
     NO_SYSTEM_FONTS_ENV,
     PADDING_DEFAULT,
     _break_chunks,
     _excel_to_px,
     _font_candidates,
+    _gdi_widths,
     _line_px,
     _max_digit_px,
-    _px_to_excel,
+    _text_room,
     count_lines,
+    get_char_size,
     get_row_height,
     get_text_px,
     get_text_size,
@@ -233,7 +240,7 @@ def test_hyphenated_token_breaks_after_its_dashes():
 
     packed: list[str] = [""]
     for chunk in _break_chunks(token):
-        if get_text_px(packed[-1] + chunk) <= room + FIT_TOLERANCE_PX:
+        if get_text_px(packed[-1] + chunk) <= room:
             packed[-1] += chunk
         else:
             packed.append(chunk)
@@ -292,8 +299,14 @@ def test_text_is_measured_in_the_cell_font_not_the_default_one():
     assert _measured_as_itself("Arial") and _measured_as_itself("Calibri")
     text = "wrapping depends on the font"
 
-    # Exactly the room Calibri needs, with none of auto width's breathing room
-    width = _px_to_excel(get_text_px(text, None, "Calibri")) - PADDING_DEFAULT
+    width = next(
+        size
+        for size in range(1, 100)
+        if count_lines(
+            text, _text_room(size, False, None, "Calibri", False), None, "Calibri"
+        )
+        == 1
+    )
 
     def rows_in(family: str) -> int:
         _, heights = write(
@@ -380,6 +393,209 @@ def test_dates_and_missing_values_are_measured_as_shown():
     )
     assert widths[0] <= get_text_size("23 - January")
     assert all(lines(heights, row) == 1 for row in (1, 2))
+
+
+def written_rows(table: ep.Table) -> dict[int, float]:
+    """
+    Heights of the rows saved with a custom height, which is what Excel reads.
+
+    What was passed to ``set_row`` is not enough: xlsxwriter leaves out a
+    height it takes for the default, and Excel then sizes that row itself.
+    """
+    buffer = io.BytesIO()
+    workbook = xlsxwriter.Workbook(buffer)
+    worksheet = workbook.add_worksheet()
+    write_table(workbook, worksheet, table, ep.Style())
+    workbook.close()
+    with zipfile.ZipFile(buffer) as archive:
+        sheet = archive.read("xl/worksheets/sheet1.xml").decode()
+    rows = (
+        dict(re.findall(r'(\w+)="([^"]*)"', match.group(1)))
+        for match in re.finditer(r"<row ([^>]*)>", sheet)
+    )
+    return {
+        int(attrs["r"]) - 1: float(attrs["ht"])
+        for attrs in rows
+        if attrs.get("customHeight") == "1"
+    }
+
+
+@pytest.mark.parametrize("font_size", [8, 9, 10, 11])
+def test_every_wrapped_row_is_saved_with_its_height(font_size: int):
+    """
+    A one-line row of a small font comes to the default 15pt, which xlsxwriter
+    used to drop - leaving Excel to size it, with an empty second line under
+    text that nearly fills its column.
+    """
+    text = "a sentence long enough that no sensible column can hold it in one line"
+    rows = written_rows(
+        ep.Table(
+            data=pd.DataFrame({"col": ["one line", text]}),
+            wrap_header=True,
+            max_col_size=20,
+            style=ep.Style(font_size=font_size),
+        )
+    )
+    assert set(rows) == {0, 1, 2}, "a row was left for Excel to size"
+    assert rows[2] > rows[1]
+
+
+def test_text_that_fits_whole_near_the_edge_wraps():
+    """
+    Excel draws this sentence on two lines, though it measures 541 of the 555
+    pixels its column holds: it wraps text that fits whole too, once the text
+    comes near the edge.
+    """
+    assert _measured_as_itself("Arial")
+    text = (
+        "Lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod "
+        "tempor incididunt ut labore test"
+    )
+    rows = written_rows(
+        ep.Table(
+            data=pd.DataFrame({"text": [text]}),
+            wrap_header=True,
+            column_width={"text": 80},
+            style=ep.Style(font_family="Arial", font_size=9),
+        )
+    )
+    assert 1 in rows and lines(rows, 1, 9) == 2
+
+
+def test_a_line_holds_what_fits_it_to_the_pixel():
+    """Measured as Excel draws it, a line breaks a pixel past its room, not before."""
+    text = "hello world"
+    width = get_text_px(text)
+    assert count_lines(text, width) == 1
+    assert count_lines(text, width - 1) == 2
+
+
+def test_every_row_checked_in_excel_gets_the_lines_excel_drew():
+    """
+    Every cell in excel_verified_cells.json was opened in Excel and its lines
+    counted by eye. Measured here, on any machine with or without the fonts,
+    each row must come to the lines Excel drew.
+    """
+    cells = json.loads(
+        (Path(__file__).parent / "excel_verified_cells.json").read_text(
+            encoding="utf-8"
+        )
+    )
+
+    def cell_lines(cell: dict) -> int:
+        room = _text_room(
+            cell["column_units"],
+            cell["filtered"],
+            cell["font_size"],
+            cell["font_family"],
+            cell["bold"],
+        )
+        return count_lines(
+            cell["text"], room, cell["font_size"], cell["font_family"], cell["bold"]
+        )
+
+    rows = {(cell["sheet"], cell["row"]) for cell in cells}
+    predicted = {
+        row: max(cell_lines(c) for c in cells if (c["sheet"], c["row"]) == row)
+        for row in rows
+    }
+    drawn = {(cell["sheet"], cell["row"]): cell["excel_row_lines"] for cell in cells}
+    assert predicted == drawn
+
+
+def test_a_url_excel_wraps_on_three_lines_is_given_three():
+    """
+    Excel draws a URL like this in three lines, where it used to be sized for
+    two: its first two pieces come within a few pixels of the 555 the column
+    holds.
+    """
+    assert _measured_as_itself("Arial")
+    url = (
+        "https://test.example.com/lorem-ipsum?dolor=sit&amet=consectetur"
+        "&adipiscing=elit&tempor=incididunt-labore-et&dolore=&magna="
+        "aliqua:ut:enim:ad:minim:veniam:quis-nostrud"
+    )
+    rows = written_rows(
+        ep.Table(
+            data=pd.DataFrame({"URL": [url]}),
+            wrap_header=True,
+            column_width={"URL": 80},
+            style=ep.Style(font_family="Arial", font_size=9),
+        )
+    )
+    assert 1 in rows and lines(rows, 1, 9) == 3
+
+
+def test_a_size_excels_widths_are_not_carried_for_is_measured_by_the_font():
+    """
+    Excel's own widths are carried for the sizes reports are written in. Off
+    those, a font is measured by its own widths and kerning - from its file
+    where it is installed, carried where it is not - and the two agree.
+    """
+    assert _gdi_widths("Arial", 36, False) is not None
+    assert _gdi_widths("Arial", 37, False) is None
+    apart = get_char_size("A", 37, "Arial") + get_char_size("V", 37, "Arial")
+    installed = get_text_px("AV", 37, "Arial")
+    with no_system_fonts():
+        carried = get_text_px("AV", 37, "Arial")
+    assert installed < apart, "measured without the font's kerning"
+    assert carried == pytest.approx(installed, abs=0.05)
+
+
+def test_without_excels_widths_text_is_measured_by_the_font(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A broken install loses Excel's widths, not its sizing: the font's own take over."""
+    monkeypatch.setattr(table, "GDI_WIDTHS_FILE", "missing.json.gz")
+    ep.clear_font_caches()
+    try:
+        assert _gdi_widths("Calibri", 11, False) is None
+        assert get_text_px("hello") != round(get_text_px("hello"))
+    finally:
+        monkeypatch.undo()
+        ep.clear_font_caches()
+    assert get_text_px("hello") == round(get_text_px("hello"))
+
+
+def test_without_fontconfig_fonts_are_found_by_file_name_alone(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A machine with no fc-match is not asked to run it."""
+    monkeypatch.setattr(table.shutil, "which", lambda name: None)
+    table._fc_match.cache_clear()
+    try:
+        assert table._fc_match("Arial", False) is None
+    finally:
+        monkeypatch.undo()
+        table._fc_match.cache_clear()
+
+
+def test_fontconfig_is_tried_once_every_file_name_has_missed(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """fontconfig's answer comes after the names a font is usually installed as."""
+    monkeypatch.setattr(table, "_fc_match", lambda family, bold: "/fonts/found.ttf")
+    files = list(table._font_files("Some Family", False))
+    assert files[-1] == "/fonts/found.ttf"
+    assert files[:-1] == list(_font_candidates("Some Family"))
+
+
+def test_a_missing_font_is_warned_about_once(caplog: pytest.LogCaptureFixture):
+    """A stand-in is reported the first time, not for every cell measured in it."""
+    ep.clear_font_caches()
+    with caplog.at_level(logging.WARNING, logger="excelipy"):
+        table._report_substituted("No Such Font", False, carried=False)
+        table._report_substituted("No Such Font", False, carried=False)
+    ep.clear_font_caches()
+    assert [r.levelno for r in caplog.records] == [logging.WARNING]
+
+
+def test_a_default_font_with_no_known_digit_is_measured(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Measured in Excel's own widths, Calibri 11's digit is the documented 7."""
+    monkeypatch.setattr(table, "EXCEL_DIGIT_PX", {})
+    assert _max_digit_px() == 7
 
 
 if __name__ == "__main__":

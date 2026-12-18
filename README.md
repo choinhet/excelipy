@@ -82,11 +82,16 @@ Nothing has to be installed for the fonts excelipy carries the widths of:
 | Times New Roman | ✅ | ✅ |
 | Courier New | ✅ | ✅ |
 
-These are the advance widths and kerning pairs of the fonts themselves, so a
-report generated in Airflow comes out laid out exactly as the same code lays it
-out on a workstation - every column width and row height identical. A font that
-*is* installed is measured from its own file instead, at the size and precision
-the carried widths were read at, so the two paths agree to the pixel.
+For these, excelipy carries the widths Excel itself draws each character at:
+whole pixels, read off Windows' text engine for every size from 6 to 36pt
+(and 40, 44, 48, 54, 60 and 72). Excel wraps a cell on exactly those widths,
+so wrapped text is given the lines Excel draws - not one more, not one fewer -
+and a report generated in Airflow, on a Mac or on Windows comes out
+identical, whatever fonts the machine has.
+
+At any other size, these fonts are measured by their own advance widths and
+kerning pairs, also carried - or from the font's file where it is installed,
+at the same precision, so the two paths agree to the pixel.
 
 Any other family - Verdana, Segoe UI, Consolas - is measured from its file if
 it is there and from a stand-in if it is not, and a stand-in is roughly a
@@ -122,6 +127,11 @@ EXCELIPY_NO_SYSTEM_FONTS=1 python report.py   # PowerShell: $env:EXCELIPY_NO_SYS
 The carried widths are built by `tools/generate_font_metrics.py`, which reads
 them off the metric-compatible faces (Carlito, Caladea and Liberation, all SIL
 Open Font License 1.1) - run it to add a family.
+
+The widths Excel draws are built by `tools/generate_gdi_widths.py`, which has to
+run on Windows with the fonts installed. It checks them against
+`tests/excel_verified_cells.json` - cells whose lines were counted by eye in
+Excel - and `tools/measure_gdi.py` reports how Windows' widths wrap those cells.
 
 ## Usage
 

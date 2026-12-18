@@ -150,6 +150,17 @@ LONG = "a sentence long enough that no sensible column can hold it on one line"
 LONGER = " ".join([LONG, "and then it keeps going for a good while after that"])
 WORD = "one-unbroken-token-far-too-long-for-any-of-these-columns-to-hold-it"
 FONT_SENSITIVE = "wrapping depends on the font"
+NEAR_EDGE = [
+    "Lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor "
+    "incididunt ut labore test",
+    "Lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor",
+    SHORT,
+]
+URL = (
+    "https://test.example.com/lorem-ipsum?dolor=sit&amet=consectetur"
+    "&adipiscing=elit&tempor=incididunt-labore-et&dolore=&magna="
+    "aliqua:ut:enim:ad:minim:veniam:quis-nostrud"
+)
 
 
 def merged_header_frame() -> pd.DataFrame:
@@ -328,6 +339,26 @@ def build() -> list[Case]:
             font_family="Arial",
             wrap_header=True,
             max_col_size=20,
+        ),
+        case(
+            "23 small font near the edge",
+            "No empty band and nothing clipped: Arial 9, the first a few pixels "
+            "short of the edge, which Excel still wraps onto a second line.",
+            {"text": NEAR_EDGE},
+            font_family="Arial",
+            font_sizes={idx: 9 for idx in range(len(NEAR_EDGE))},
+            wrap_header=True,
+            column_width={"text": 80},
+        ),
+        case(
+            "24 url near the edge",
+            "Three lines, none clipped: Excel breaks after 'lorem-', where the "
+            "first two pieces measure a few pixels short of the column.",
+            {"text": [URL]},
+            font_family="Arial",
+            font_sizes={0: 9},
+            wrap_header=True,
+            column_width={"text": 80},
         ),
     ]
 
